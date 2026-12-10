@@ -11,6 +11,15 @@ set -u
 #
 # 3. Custom Running Mode: 60s of voice, 30s of 180bpm metronome.
 #    ./txt2mp3 -r -b 180 -v 60 -m 30 book.txt
+#
+# 4. Markdown: .md/.markdown files are read as formatted text, like the
+#    just-read-it reader: headings without '#', with silence before (900 ms for
+#    H1, 750 ms for H2, 600 ms otherwise) and 300 ms after; 400 ms after each
+#    paragraph and horizontal rule; 250 ms after list items and table rows.
+#    Links read as their text, bare URLs as "link to <domain>", images as
+#    "Image: <alt>", code blocks as "Code block, skipped". -L reads them
+#    literally instead.
+#    ./txt2mp3 notes.md
 
 # Default values
 BPM=170
@@ -18,6 +27,7 @@ VOICE_SEC=45
 METRO_SEC=45
 RUN_MODE=false
 DEBUG_MODE=false
+LITERAL_MODE=false
 
 usage() {
     echo "Usage: $0 [options] input_file.[txt|md]"
@@ -28,6 +38,7 @@ usage() {
     echo "  -v SECONDS       Voice block duration in running mode (default: 45)"
     echo "  -m SECONDS       Metronome block duration in running mode (default: 45)"
     echo "  -d               Enable debug summary and keep temp working files"
+    echo "  -L               Read Markdown input literally, without its structure"
     echo "  -h               Show this help"
     exit 1
 }
@@ -60,6 +71,247 @@ synthesize_sentence() {
 
     # Fallback when flite CLI is unavailable: use ffmpeg's libflite audio source.
     ffmpeg -nostdin -hide_banner -loglevel error -y -f lavfi -i "flite=textfile='$textfile':voice=slt" -c:a pcm_s16le "$out_wav"
+}
+
+# Converts Markdown to one spoken block per line, with [[PAUSE ms]] lines for
+# the silence before and after each block. Pauses are inserted as real silence
+# after the 1.5x tempo change, so their length does not change.
+markdown_to_speech() {
+    python3 - "$1" "$2" <<'PY'
+import html
+import re
+import sys
+from urllib.parse import urlsplit
+
+source = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+lines = source.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4).split("\n")
+out = []
+
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
+SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
+RULE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+ITEM = re.compile(r"^( {0,3})([-+*]|(\d{1,9})[.)])(?:([ \t]+)(.*))?$")
+QUOTE = re.compile(r"^ {0,3}> ?(.*)$")
+TABLE_DELIM = re.compile(r"^ *\|? *:?-+:? *(\| *:?-+:? *)*\|? *$")
+REF_DEF = re.compile(r"^ {0,3}\[([^\]]+)\]:\s*\S")
+FOOTNOTE_DEF = re.compile(r"^ {0,3}\[\^[^\]]+\]:")
+ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
+PLACEHOLDER = re.compile("\ue000(\\d+)\ue001")
+BARE_URL = re.compile(r"(?<![\w/@])(?:(?:https?|ftp)://|www\.)[^\s<]*[^\s<.,:;\"')\]!?*_~]")
+LABEL = r"((?:[^\[\]]|\[[^\[\]]*\])*)"
+
+refs = {" ".join(m.group(1).lower().split()) for m in map(REF_DEF.match, lines) if m}
+
+
+def link_domain(url):
+    if url.lower().startswith("www."):
+        url = "http://" + url
+    try:
+        return urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+
+
+def inline(text):
+    protected = []
+
+    def protect(value):
+        protected.append(value)
+        return f"\ue000{len(protected) - 1}\ue001"
+
+    text = re.sub(r"\\\n| {2,}\n|\n", " ", text)
+    text = ESCAPE.sub(lambda m: protect(m.group(1)), text)
+    text = re.sub(r"(`+)(.+?)\1", lambda m: protect(m.group(2).strip() or m.group(2)), text, flags=re.S)
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = re.sub(r"<((?:https?|ftp)://[^\s<>]+)>",
+                  lambda m: protect(f"link to {link_domain(m.group(1))}" if link_domain(m.group(1)) else ""), text)
+    text = re.sub(r"<(?:mailto:)?([^\s<>@]+@[^\s<>]+)>", lambda m: protect(m.group(1)), text)
+    text = re.sub(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>", "", text)
+    text = re.sub(r"\[\^[^\]\s]+\]", "", text)
+
+    def image(m):
+        alt = m.group(1).strip()
+        return f"Image: {alt}" if alt else ""
+
+    text = re.sub(r"!\[" + LABEL + r"\](?:\([^)]*\)|\[[^\]]*\])?", image, text)
+    text = re.sub(r"\[" + LABEL + r"\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\[" + LABEL + r"\]\[[^\]]*\]", r"\1", text)
+    text = re.sub(r"\[" + LABEL + r"\]",
+                  lambda m: m.group(1) if " ".join(m.group(1).lower().split()) in refs else m.group(0), text)
+    text = BARE_URL.sub(lambda m: protect(f"link to {link_domain(m.group(0))}" if link_domain(m.group(0)) else m.group(0)), text)
+    emphasis = (
+        r"(\*\*\*|\*\*|\*|~~|~)(?=\S)(.+?)(?<=\S)\1",
+        r"(?<![A-Za-z0-9_])(___|__|_)(?=\S)(.+?)(?<=\S)\1(?![A-Za-z0-9_])",
+    )
+    previous = None
+    while previous != text:
+        previous = text
+        for pattern in emphasis:
+            text = re.sub(pattern, r"\2", text)
+    text = html.unescape(text)
+    while PLACEHOLDER.search(text):
+        text = PLACEHOLDER.sub(lambda m: protected[int(m.group(1))], text)
+    return text
+
+
+def block(text, before=0, after=400, raw=False):
+    text = " ".join((text if raw else inline(text)).split())
+    if not text:
+        return
+    if before:
+        out.append(f"[[PAUSE {before}]]")
+    # A spoken line can never be read as a pause line.
+    out.append(text.replace("[[", "[ ["))
+    if after:
+        out.append(f"[[PAUSE {after}]]")
+
+
+def heading(text, level):
+    block(text, {1: 900, 2: 750}.get(level, 600), 300)
+
+
+def split_row(row):
+    row = row.strip()
+    if row.startswith("|"):
+        row = row[1:]
+    if row.endswith("|") and not row.endswith("\\|"):
+        row = row[:-1]
+    return [inline(cell).strip() for cell in re.split(r"(?<!\\)\|", row)]
+
+
+def starts_block(line):
+    return bool(ATX.match(line) or RULE.match(line) or FENCE.match(line) or QUOTE.match(line)
+                or (ITEM.match(line) and (ITEM.match(line).group(5) or "").strip()))
+
+
+def parse(lines):
+    paragraph = []
+
+    def flush():
+        if paragraph:
+            block("\n".join(paragraph))
+            paragraph.clear()
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            flush()
+            i += 1
+            continue
+        if paragraph and SETEXT.match(line):
+            heading("\n".join(paragraph), 1 if "=" in line else 2)
+            paragraph.clear()
+            i += 1
+            continue
+        fence = FENCE.match(line)
+        if fence:
+            flush()
+            mark = fence.group(1)
+            i += 1
+            while i < len(lines) and not re.match(r"^ {0,3}" + re.escape(mark[0]) + "{" + str(len(mark)) + r",}\s*$", lines[i]):
+                i += 1
+            block("Code block, skipped", 0, 0, raw=True)
+            i += 1
+            continue
+        if not paragraph and line.startswith("    "):
+            while i < len(lines) and (lines[i].startswith("    ") or not lines[i].strip()):
+                i += 1
+            block("Code block, skipped", 0, 0, raw=True)
+            continue
+        match = ATX.match(line)
+        if match:
+            flush()
+            heading(match.group(2) or "", len(match.group(1)))
+            i += 1
+            continue
+        if RULE.match(line):
+            flush()
+            out.append("[[PAUSE 400]]")
+            i += 1
+            continue
+        if not paragraph and (REF_DEF.match(line) or FOOTNOTE_DEF.match(line)):
+            i += 1
+            while FOOTNOTE_DEF.match(line) and i < len(lines) and lines[i].startswith("    "):
+                i += 1
+            continue
+        if QUOTE.match(line):
+            flush()
+            quoted = []
+            while i < len(lines) and lines[i].strip():
+                m = QUOTE.match(lines[i])
+                if not m and starts_block(lines[i]):
+                    break
+                quoted.append(m.group(1) if m else lines[i])
+                i += 1
+            parse(quoted)
+            continue
+        if (not paragraph and "|" in line and i + 1 < len(lines)
+                and TABLE_DELIM.match(lines[i + 1]) and ("|" in lines[i + 1] or "|" in line.strip()[1:-1])):
+            headers = split_row(line)
+            i += 2
+            rows = []
+            while i < len(lines) and lines[i].strip() and "|" in lines[i]:
+                rows.append(split_row(lines[i]))
+                i += 1
+            if not rows:
+                block(", ".join(c for c in headers if c), after=250, raw=True)
+            for row in rows:
+                pairs = []
+                for index, cell in enumerate(row):
+                    header = headers[index] if index < len(headers) else ""
+                    pairs.append(f"{header}: {cell}" if header else cell)
+                block(", ".join(p for p in pairs if p.strip()), after=250, raw=True)
+            continue
+        match = ITEM.match(line)
+        if match and (not paragraph or (match.group(5) or "").strip()):
+            flush()
+            indent = len(match.group(1)) + len(match.group(2)) + len(match.group(4) or " ")
+            body = [match.group(5) or ""]
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                if not nxt.strip():
+                    if i + 1 < len(lines) and lines[i + 1].startswith(" " * indent) and lines[i + 1].strip():
+                        body.append("")
+                        i += 1
+                        continue
+                    break
+                if nxt.startswith(" " * indent):
+                    body.append(nxt[indent:])
+                elif ITEM.match(nxt) or starts_block(nxt):
+                    break
+                else:
+                    body.append(nxt.strip())
+                i += 1
+            first = []
+            while body and body[0].strip() and not (first and starts_block(body[0])):
+                first.append(body.pop(0))
+            number = f"{match.group(3)}. " if match.group(3) else ""
+            text = inline("\n".join(first)).strip()
+            block(number + text, after=250, raw=True)
+            parse(body)
+            continue
+        paragraph.append(line)
+        i += 1
+    flush()
+
+
+parse(lines)
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    handle.write("\n".join(out) + "\n")
+PY
+}
+
+# Prints a cached WAV of the given milliseconds of silence in the voice format.
+silence_wav() {
+    local ms="$1"
+    local wav="$TEMP_DIR/silence_${ms}.wav"
+    if [[ ! -f "$wav" ]]; then
+        sox -n -r 44100 -c 1 -b 16 "$wav" trim 0 "$(echo "scale=3; $ms / 1000" | bc)" || return 1
+    fi
+    printf '%s\n' "$wav"
 }
 
 concat_wavs_batched() {
@@ -116,9 +368,10 @@ concat_wavs_batched() {
 }
 
 # Parse flags
-while getopts "drb:v:m:h" opt; do
+while getopts "dLrb:v:m:h" opt; do
     case "$opt" in
         d) DEBUG_MODE=true ;;
+        L) LITERAL_MODE=true ;;
         r) RUN_MODE=true ;;
         b) BPM=$OPTARG ;;
         v) VOICE_SEC=$OPTARG ;;
@@ -169,9 +422,23 @@ else
     OUTPUT_MP3="${FILENAME}_standard.mp3"
 fi
 
+SPEECH_SOURCE="$INPUT_FILE"
+shopt -s nocasematch
+if [[ "$LITERAL_MODE" != true && "$INPUT_FILE" =~ \.(md|markdown)$ ]]; then
+    require_cmd python3
+    echo "📑 Reading Markdown structure..."
+    SPEECH_SOURCE="$TEMP_DIR/markdown_speech.txt"
+    if ! markdown_to_speech "$INPUT_FILE" "$SPEECH_SOURCE"; then
+        echo "❌ Error: Failed to read Markdown structure."
+        rm -rf "$TEMP_DIR"
+        exit 1
+    fi
+fi
+shopt -u nocasematch
+
 echo "🧹 Pre-processing text..."
 # Standardize quotes/dashes and strip non-ASCII to prevent flite errors
-sed "s/[“”]/\"/g; s/[‘’]/'/g; s/…/.../g; s/[—–]/-/g" "$INPUT_FILE" | tr -cd '\11\12\15\40-\176' > "$CLEAN_TEXT"
+sed "s/[“”]/\"/g; s/[‘’]/'/g; s/…/.../g; s/[—–]/-/g" "$SPEECH_SOURCE" | tr -cd '\11\12\15\40-\176' > "$CLEAN_TEXT"
 # Split into sentences
 sed -i -E 's/([.!?])\s+/\1\n/g' "$CLEAN_TEXT"
 
@@ -191,9 +458,27 @@ READ_NONEMPTY_COUNT=0
 VOICE_SEGMENT_COUNT=0
 VOICE_DURATION_TOTAL=0
 METRO_INSERT_COUNT=0
+PAUSE_COUNT=0
 
 while IFS= read -r line; do
     [[ -z "$line" ]] && continue
+    if [[ "$line" =~ ^\[\[PAUSE\ ([0-9]+)\]\]$ ]]; then
+        PAUSE_MS="${BASH_REMATCH[1]}"
+        if ! PAUSE_WAV=$(silence_wav "$PAUSE_MS"); then
+            echo "❌ Error: Failed to generate ${PAUSE_MS} ms of silence."
+            rm -rf "$TEMP_DIR"
+            exit 1
+        fi
+        add_concat_file "$PAUSE_WAV"
+        ((SEGMENT_COUNT++))
+        ((PAUSE_COUNT++))
+        DUR=$(echo "scale=3; $PAUSE_MS / 1000" | bc)
+        VOICE_DURATION_TOTAL=$(echo "$VOICE_DURATION_TOTAL + $DUR" | bc)
+        if [ "$RUN_MODE" = true ]; then
+            CURRENT_BLOCK_DURATION=$(echo "$CURRENT_BLOCK_DURATION + $DUR" | bc)
+        fi
+        continue
+    fi
     ((READ_NONEMPTY_COUNT++))
 
     SENTENCE_STD="$TEMP_DIR/std_${CHUNK_COUNT}.wav"
@@ -312,6 +597,7 @@ if [ "$DEBUG_MODE" = true ]; then
     echo "   Voice segments synthesized: $VOICE_SEGMENT_COUNT"
     echo "   Voice segments skipped: $SKIPPED_COUNT"
     echo "   Metronome inserts: $METRO_INSERT_COUNT"
+    echo "   Markdown pauses: $PAUSE_COUNT"
     echo "   Expected audio (s): $EXPECTED_TOTAL"
     echo "   Final MP3 duration (s): $FINAL_DURATION"
     echo "   Temp files kept at: $TEMP_DIR"
