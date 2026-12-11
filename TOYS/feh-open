@@ -83,7 +83,7 @@ if [ $SORT == "name" ];then
 
 
 if [ -z $RELOAD_TIME_SECONDS ]; then
-    if [ $SORT == "filename" -o $SORT == "name"  ];then
+    if [ $SORT == "filename" -o $SORT == "name" -o $SORT == "mtime" ];then
         if [ "$SLOW_FS" == "YES" ]; then
             RELOAD_TIME_SECONDS=$(shuf -i 300-600 -n 1)
         else
@@ -175,6 +175,31 @@ open_grouped() {
     done
 }
 
+# -s mtime on a directory with an upload-order list (UPLOAD_ORDER: names, oldest first, one per
+# line; the anime scene scan writes one): use the list instead of feh's own mtime sort, which
+# stat()s every file, one network round trip each on NFS over a VPN (~35 min for 12k files, on
+# every reload). The list is refreshed from the directory's copy at each reload, so new images
+# appear without a restart: at the end with -r, at the start otherwise.
+UPLOAD_ORDER=.upload-order.txt
+open_ordered() {
+    DIR_LOCAL="$1"
+    listfile="/tmp/feh_order_$$.txt"
+    refresh() {
+        if [ $REVERSE == "YES" ]; then cat "$DIR_LOCAL/$UPLOAD_ORDER"; else tac "$DIR_LOCAL/$UPLOAD_ORDER"; fi \
+            | awk -v d="$DIR_LOCAL" 'NF && !seen[$0]++ {print d "/" $0}' > "$listfile.tmp" && mv "$listfile.tmp" "$listfile"
+    }
+    refresh
+    echo "feh-open: $(wc -l < "$listfile") images in upload order from $DIR_LOCAL/$UPLOAD_ORDER"
+    declare -a ORDER_ARGS=()
+    for a in "${FEH_ARGS[@]}"; do case "$a" in --randomize|--sort=*|--reverse) ;; *) ORDER_ARGS+=("$a") ;; esac; done
+    feh "${ORDER_ARGS[@]}" --filelist "$listfile" &
+    fehpid=$!
+    if [ "$RELOAD_TIME_SECONDS" -gt 0 ] 2>/dev/null; then
+        # copy the list a little more often than feh reloads, for as long as feh runs
+        ( while sleep $(( RELOAD_TIME_SECONDS / 2 + 1 )); kill -0 $fehpid 2>/dev/null; do refresh; done; rm -f "$listfile" ) &
+    fi
+}
+
 open_directory() {
 
 
@@ -191,7 +216,9 @@ open_directory() {
     tmp_find_file=tmp_find_${RANDOM}
 
     if [ $SORT == "mtime" ];then
-        find "$DIR_LOCAL" -mindepth 1 -maxdepth 1 -type f \( -iname \*jpeg -or -iname \*gif -or -iname \*png -or -iname \*jpg \) -printf "%T@ %Tc %p\n" | sort -rn | sed 's/[^\/]\{1,\}\//\//'  > /tmp/$tmp_find_file
+        # same order as feh's: newest first, oldest first with -r
+        if [ $REVERSE == "YES" ]; then order=-n; else order=-rn; fi
+        find "$DIR_LOCAL" -mindepth 1 -maxdepth 1 -type f \( -iname \*jpeg -or -iname \*gif -or -iname \*png -or -iname \*jpg \) -printf "%T@ %Tc %p\n" | sort $order | sed 's/[^\/]\{1,\}\//\//'  > /tmp/$tmp_find_file
     else
         
     find "$DIR_LOCAL" -mindepth 1 -maxdepth 1 -type f \( -iname \*jpeg -or -iname \*gif -or -iname \*png -or -iname \*jpg \) |sort > /tmp/$tmp_find_file
@@ -285,6 +312,8 @@ if [[ -n ${DIR} ]]; then
         DIR="$(echo $DIR | sed 's/\/[^\/]\{1,\}$//')"
         open_file "${DIR}" "${FILE}"
 
+    elif [ -d "${DIR}" ] && [ $SORT == "mtime" ] && [ -f "${DIR}/$UPLOAD_ORDER" ]; then # upload-order list
+        open_ordered "${DIR}"
     elif [ -d "${DIR}" ] && [ -n "$GROUPMAX" ]; then # a directory, sampled per prefix group
         open_grouped "${DIR}"
     elif [ -d "${DIR}" ]; then # a directory is given
