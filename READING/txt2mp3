@@ -20,6 +20,13 @@ set -u
 #    "Image: <alt>", code blocks as "Code block, skipped". -L reads them
 #    literally instead.
 #    ./txt2mp3 notes.md
+#
+# 5. Pacing: inside a paragraph, text is read with short silences at its
+#    punctuation: 200 ms between sentences, 350 ms after an ellipsis, 200 ms at
+#    a dash break (an em dash, "--", or a spaced hyphen or en dash) and 150 ms after a
+#    semicolon or colon. Abbreviations and initials ("Mr.", "J. R.") get none.
+#    This applies to .txt and .md input; -P turns it off.
+#    ./txt2mp3 -P book.txt
 
 # Default values
 BPM=170
@@ -28,6 +35,7 @@ METRO_SEC=45
 RUN_MODE=false
 DEBUG_MODE=false
 LITERAL_MODE=false
+PACING=true
 
 usage() {
     echo "Usage: $0 [options] input_file.[txt|md]"
@@ -39,6 +47,7 @@ usage() {
     echo "  -m SECONDS       Metronome block duration in running mode (default: 45)"
     echo "  -d               Enable debug summary and keep temp working files"
     echo "  -L               Read Markdown input literally, without its structure"
+    echo "  -P               No pauses at punctuation inside paragraphs"
     echo "  -h               Show this help"
     exit 1
 }
@@ -304,6 +313,93 @@ with open(sys.argv[2], "w", encoding="utf-8") as handle:
 PY
 }
 
+# Splits each spoken line at its punctuation into separate lines, with a
+# [[PAUSE ms]] line between them, so sentences, ellipses, dash breaks,
+# semicolons and colons get a short silence. The third argument is 1 when the
+# input came from markdown_to_speech, whose pause lines are kept; in other
+# text a line that looks like a pause line is spoken.
+pace_speech() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import re
+import sys
+
+SENTENCE_MS = 200
+ELLIPSIS_MS = 350
+DASH_MS = 200
+CLAUSE_MS = 150
+
+PAUSE_LINE = re.compile(r"^\[\[PAUSE \d+\]\]$")
+CLOSERS = "\"'”’)\\]」』"
+# Each break ends before the next word. Order matters: an ellipsis or dash
+# before a sentence end wins over the sentence end.
+BREAK = re.compile(
+    r"(?P<ellipsis>(?:\.\s?\.\s?\.|…)[.!?]*[" + CLOSERS + r"]*)(?=\s)"
+    r"|(?P<dash>\s*(?:—|--+)\s*[" + CLOSERS + r"]*(?=\s|\w)|\s[–-]\s+)"
+    r"|(?P<sentence>[.!?]+[" + CLOSERS + r"]*)(?=\s)"
+    r"|(?P<clause>[;:][" + CLOSERS + r"]*)(?=\s)"
+)
+ABBREVIATIONS = {
+    "mr", "mrs", "ms", "dr", "st", "prof", "sr", "jr", "vs", "etc", "e.g", "i.e",
+    "mt", "no", "vol", "ch", "fig", "approx", "dept", "co", "inc", "ltd", "a.m", "p.m",
+}
+
+
+def is_abbreviation(text, end):
+    """True when the '.' ending at `end` closes an abbreviation or an initial."""
+    word = re.search(r"([\w.]+)\.$", text[:end])
+    if not word:
+        return False
+    token = word.group(1).lower()
+    # A single capital letter is an initial ("J. R. Tolkien"), except "I".
+    return token in ABBREVIATIONS or (len(token) == 1 and text[end - 2].isupper() and token != "i")
+
+
+def pace(line):
+    """Yields (text, pause_ms) pieces; the last piece has no pause."""
+    start = 0
+    for m in BREAK.finditer(line):
+        kind = m.lastgroup
+        end = m.end()
+        if kind == "sentence" and m.group(0).startswith(".") and len(m.group(0)) == 1 and is_abbreviation(line, end):
+            continue
+        # '"Really?" she asked': a quote and its lowercase dialogue tag are one sentence.
+        if kind == "sentence" and re.match(r"\s*[a-z]", line[end:]):
+            continue
+        piece = line[start:end] if kind != "dash" else line[start:m.start()] + re.sub(r"[\s—–-]", "", m.group(0))
+        rest = line[end:].strip()
+        if not piece.strip() or not rest or not re.search(r"\w", rest):
+            continue
+        if kind == "dash" and not re.search(r"\w", piece):
+            continue
+        ms = {"ellipsis": ELLIPSIS_MS, "dash": DASH_MS, "sentence": SENTENCE_MS, "clause": CLAUSE_MS}[kind]
+        yield piece.strip(), ms
+        start = end
+    tail = line[start:].strip()
+    if tail:
+        yield tail, 0
+
+
+trusted = sys.argv[3] == "1"
+out = []
+with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+    for raw in handle:
+        line = raw.rstrip("\n")
+        if trusted and PAUSE_LINE.match(line.strip()):
+            out.append(line.strip())
+            continue
+        line = " ".join(line.split()).replace("[[", "[ [")
+        if not line:
+            out.append("")
+            continue
+        for text, ms in pace(line):
+            out.append(text)
+            if ms:
+                out.append(f"[[PAUSE {ms}]]")
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    handle.write("\n".join(out) + "\n")
+PY
+}
+
 # Prints a cached WAV of the given milliseconds of silence in the voice format.
 silence_wav() {
     local ms="$1"
@@ -368,10 +464,11 @@ concat_wavs_batched() {
 }
 
 # Parse flags
-while getopts "dLrb:v:m:h" opt; do
+while getopts "dLPrb:v:m:h" opt; do
     case "$opt" in
         d) DEBUG_MODE=true ;;
         L) LITERAL_MODE=true ;;
+        P) PACING=false ;;
         r) RUN_MODE=true ;;
         b) BPM=$OPTARG ;;
         v) VOICE_SEC=$OPTARG ;;
@@ -423,6 +520,7 @@ else
 fi
 
 SPEECH_SOURCE="$INPUT_FILE"
+SPEECH_HAS_PAUSES=0
 shopt -s nocasematch
 if [[ "$LITERAL_MODE" != true && "$INPUT_FILE" =~ \.(md|markdown)$ ]]; then
     require_cmd python3
@@ -433,8 +531,20 @@ if [[ "$LITERAL_MODE" != true && "$INPUT_FILE" =~ \.(md|markdown)$ ]]; then
         rm -rf "$TEMP_DIR"
         exit 1
     fi
+    SPEECH_HAS_PAUSES=1
 fi
 shopt -u nocasematch
+
+if [ "$PACING" = true ]; then
+    require_cmd python3
+    PACED_SOURCE="$TEMP_DIR/paced_speech.txt"
+    if ! pace_speech "$SPEECH_SOURCE" "$PACED_SOURCE" "$SPEECH_HAS_PAUSES"; then
+        echo "❌ Error: Failed to add pauses at punctuation."
+        rm -rf "$TEMP_DIR"
+        exit 1
+    fi
+    SPEECH_SOURCE="$PACED_SOURCE"
+fi
 
 echo "🧹 Pre-processing text..."
 # Standardize quotes/dashes and strip non-ASCII to prevent flite errors
@@ -597,7 +707,7 @@ if [ "$DEBUG_MODE" = true ]; then
     echo "   Voice segments synthesized: $VOICE_SEGMENT_COUNT"
     echo "   Voice segments skipped: $SKIPPED_COUNT"
     echo "   Metronome inserts: $METRO_INSERT_COUNT"
-    echo "   Markdown pauses: $PAUSE_COUNT"
+    echo "   Pauses: $PAUSE_COUNT"
     echo "   Expected audio (s): $EXPECTED_TOTAL"
     echo "   Final MP3 duration (s): $FINAL_DURATION"
     echo "   Temp files kept at: $TEMP_DIR"
