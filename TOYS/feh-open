@@ -109,6 +109,12 @@ if [ -z $RELOAD_TIME_SECONDS ]; then
         else
             RELOAD_TIME_SECONDS=$(shuf -i 30-75 -n 1)
         fi
+        # A reload re-lists the whole directory: on a slow mount that is ~1 min per 250k files
+        # over the VPN (~1 MB/s of READDIR), with the window frozen. A directory nobody wrote
+        # to in the last day has nothing new to show, so it gets no reload there.
+        if [ "$SLOW_FS" == "YES" ] && [ $(( $(date +%s) - $(stat -c %Y "$DIR" 2>/dev/null || date +%s) )) -gt 86400 ]; then
+            NORELOAD=true
+        fi
         if [ $NORELOAD == "false" ];then 
             FEH_ARGS=(${FEH_ARGS[@]}   --reload $RELOAD_TIME_SECONDS )
             fi
@@ -232,6 +238,14 @@ open_directory() {
 #    fi
 
 
+
+    # One window in name order starts at the first file, which is feh's default: skip the
+    # pre-listing below. It reads the whole directory just to pick a start position, a second
+    # full listing next to feh's own (~1 min per 250k files on NFS over the VPN).
+    if [ "$INSTANCES" == "1" ] && [ $SORT != "mtime" ]; then
+        run_feh ${FEH_ARGS[@]} "$DIR_LOCAL"
+        return
+    fi
 
     tmp_find_file=tmp_find_${RANDOM}
 
