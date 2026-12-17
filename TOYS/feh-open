@@ -17,6 +17,26 @@ if [ -n "$screen" ]; then
 else
     window_dimensions="2350x1674"
 fi
+
+# Crash diagnostics: every feh's stderr, start and exit status go to
+# ~/.cache/feh-open/feh.log, and core dumps land in that directory (feh runs
+# from there; every path passed to it is absolute). Saved images (s key) still
+# go to the directory feh-open was started from, via --output-dir.
+FEH_LOGDIR="$HOME/.cache/feh-open"
+FEH_SAVEDIR="$PWD"
+mkdir -p "$FEH_LOGDIR"
+run_feh() {
+    (
+        cd "$FEH_LOGDIR" || exit
+        ulimit -c unlimited
+        feh --output-dir "$FEH_SAVEDIR" "$@" 2>>"$FEH_LOGDIR/feh.log" &
+        fp=$!
+        echo "[$(date '+%F %T')] pid $fp start: feh $*" >>"$FEH_LOGDIR/feh.log"
+        wait $fp; rc=$?
+        if [ $rc -gt 128 ]; then how="killed by signal $((rc - 128)) ($(kill -l $((rc - 128))))"; else how="exit status $rc"; fi
+        echo "[$(date '+%F %T')] pid $fp $how" >>"$FEH_LOGDIR/feh.log"
+    ) &
+}
 NORELOAD=false
 # Options may appear in any order; the last non-option argument is the file or directory to open.
 while [ $# -gt 0 ]; do
@@ -116,7 +136,7 @@ open_file() {
     DIR_LOCAL="$1"
     FILE_LOCAL="$2"
     echo "feh ${FEH_ARGS[@]} --start-at ${FILE_LOCAL} $DIR_LOCAL &"    
-    feh ${FEH_ARGS[@]} --start-at "${FILE_LOCAL}" "$DIR_LOCAL" &
+    run_feh ${FEH_ARGS[@]} --start-at "${FILE_LOCAL}" "$DIR_LOCAL"
 }
 
 # Build a file list from directory $1 with at most $2 images per
@@ -170,7 +190,7 @@ open_grouped() {
         [ $W -gt $total ] && W=$total
         for ((w = 0; w < W; w++)); do
             ln=$(( (w * total) / W + 1 ))
-            feh "${GROUP_ARGS[@]}" --title "feh [%u of %l] - %f  (max $N per group)" --start-at "$(sed -n ${ln}p "$listfile")" --filelist "$listfile" &
+            run_feh "${GROUP_ARGS[@]}" --title "feh [%u of %l] - %f  (max $N per group)" --start-at "$(sed -n ${ln}p "$listfile")" --filelist "$listfile"
         done
     done
 }
@@ -192,8 +212,8 @@ open_ordered() {
     echo "feh-open: $(wc -l < "$listfile") images in upload order from $DIR_LOCAL/$UPLOAD_ORDER"
     declare -a ORDER_ARGS=()
     for a in "${FEH_ARGS[@]}"; do case "$a" in --randomize|--sort=*|--reverse) ;; *) ORDER_ARGS+=("$a") ;; esac; done
-    feh "${ORDER_ARGS[@]}" --filelist "$listfile" &
-    fehpid=$!
+    run_feh "${ORDER_ARGS[@]}" --filelist "$listfile"
+    fehpid=$!   # the run_feh subshell, which lives as long as feh
     if [ "$RELOAD_TIME_SECONDS" -gt 0 ] 2>/dev/null; then
         # copy the list a little more often than feh reloads, for as long as feh runs
         ( while sleep $(( RELOAD_TIME_SECONDS / 2 + 1 )); kill -0 $fehpid 2>/dev/null; do refresh; done; rm -f "$listfile" ) &
@@ -246,7 +266,7 @@ fi
         while read -r ln; do
             f="$(sed -n ${ln}p /tmp/$tmp_find_file)"
             echo "feh ${FEH_ARGS[@]} --start-at ${f} $DIR_LOCAL &"
-            feh ${FEH_ARGS[@]} --start-at "${f}" "$DIR_LOCAL" &
+            run_feh ${FEH_ARGS[@]} --start-at "${f}" "$DIR_LOCAL"
         done < /tmp/$tmp_find_file.starts
         rm -f /tmp/$tmp_find_file.starts
         return
@@ -294,7 +314,7 @@ fi
         echo "$i $POSITION ${FILES_ARRAY[$i]}"
 
         echo "feh ${FEH_ARGS[@]} --start-at ${FILES_ARRAY[$i]} $DIR_LOCAL &"
-        feh ${FEH_ARGS[@]} --start-at "${FILES_ARRAY[$i]}" "$DIR_LOCAL" &
+        run_feh ${FEH_ARGS[@]} --start-at "${FILES_ARRAY[$i]}" "$DIR_LOCAL"
 #        echo "feh ${FEH_ARGS[@]} --start-at ${FILES_ARRAY[$i]}        --filelist=/tmp/${tmp_find_file}"
 #       feh ${FEH_ARGS[@]} --start-at "${FILES_ARRAY[$i]}"        --filelist=/tmp/${tmp_find_file} &
         let i++
