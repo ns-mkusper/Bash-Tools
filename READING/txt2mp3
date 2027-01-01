@@ -27,6 +27,15 @@ set -u
 #    semicolon or colon. Abbreviations and initials ("Mr.", "J. R.") get none.
 #    This applies to .txt and .md input; -P turns it off.
 #    ./txt2mp3 -P book.txt
+#
+# 6. Speech cleanup: before reading, text flite misreads is rewritten.
+#    Accented letters are folded ("Tokyo", not "T ky"); "St. Thomas" is
+#    "Saint Thomas" and "Elm St." is "Elm Street" (likewise "Dr."); titles such
+#    as "Mt.", "Sgt.", "Jr." and "No. 5" are read in full; "AK-47", "MI5" and
+#    "PA-28" are spelt out instead of read as US states; "US" is "U S";
+#    "¥300" is "300 yen" and "£5" is "5 pounds"; "WWII" is "World War Two";
+#    "6'2\"" is "6 foot 2"; "5 km" is "5 kilometers". -N turns it off.
+#    ./txt2mp3 -N book.txt
 
 # Default values
 BPM=170
@@ -36,6 +45,7 @@ RUN_MODE=false
 DEBUG_MODE=false
 LITERAL_MODE=false
 PACING=true
+NORMALIZE=true
 
 usage() {
     echo "Usage: $0 [options] input_file.[txt|md]"
@@ -48,6 +58,7 @@ usage() {
     echo "  -d               Enable debug summary and keep temp working files"
     echo "  -L               Read Markdown input literally, without its structure"
     echo "  -P               No pauses at punctuation inside paragraphs"
+    echo "  -N               Read the text as written, without the speech cleanup"
     echo "  -h               Show this help"
     exit 1
 }
@@ -80,6 +91,192 @@ synthesize_sentence() {
 
     # Fallback when flite CLI is unavailable: use ffmpeg's libflite audio source.
     ffmpeg -nostdin -hide_banner -loglevel error -y -f lavfi -i "flite=textfile='$textfile':voice=slt" -c:a pcm_s16le "$out_wav"
+}
+
+# Rewrites text flite misreads before anything else sees it: accented letters,
+# abbreviations ("St.", "Dr.", "Mt.", "Jr."), two-letter codes flite reads as US
+# states ("AK-47", "MI5"), "US", currencies other than "$", WWII, heights and
+# units. The third argument is 1 when pause lines from markdown_to_speech are
+# in the input; they are kept as they are. -N turns it off.
+normalize_speech() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import re
+import sys
+import unicodedata
+
+# Rewrites text that flite misreads into words it reads correctly. flite's own
+# text rules expand two capital letters to a US state ("AK-47" -> "Alaska 47",
+# "MI5" -> "Michigan 5"), read a lone "St."/"Dr." as "street"/"drive" (txt2mp3
+# reads each sentence on its own, so "St. Thomas" reached flite as "St."), read
+# "US" as "us", drop currency signs other than "$", and spell units as letters.
+# Later, txt2mp3 keeps ASCII only, so accented letters are folded here first
+# ("Tōkyō" -> "Tokyo") instead of being dropped ("T ky").
+
+PAUSE_LINE = re.compile(r"^\[\[PAUSE \d+\]\]$")
+
+# Letters without a decomposition to a base letter.
+FOLD = {
+    "ß": "ss", "æ": "ae", "Æ": "Ae", "œ": "oe", "Œ": "Oe", "ø": "o", "Ø": "O",
+    "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ð": "d", "Ð": "D", "þ": "th",
+    "Þ": "Th", "ı": "i", "ħ": "h", "ŋ": "ng",
+    "\u00a0": " ", "\u2009": " ", "\u202f": " ", "\u2007": " ", "\u200a": " ",
+    "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "", "\u00ad": "",
+    "″": '"', "′": "'", "‐": "-", "‑": "-", "−": "-", "×": " x ",
+}
+
+
+def fold_letters(text):
+    out = []
+    for ch in text:
+        if ch in FOLD:
+            out.append(FOLD[ch])
+        elif ord(ch) > 127 and unicodedata.category(ch).startswith("L"):
+            base = "".join(c for c in unicodedata.normalize("NFKD", ch) if not unicodedata.combining(c))
+            out.append(base if base.isascii() else ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+# Titles before a name. "St." and "Dr." are decided by context below.
+TITLES = {
+    "Mr": "Mister", "Mrs": "Missus", "Ms": "Miz", "Mt": "Mount", "Ft": "Fort",
+    "Sgt": "Sergeant", "Lt": "Lieutenant", "Col": "Colonel", "Capt": "Captain",
+    "Cpl": "Corporal", "Pvt": "Private", "Maj": "Major", "Gen": "General",
+    "Adm": "Admiral", "Cmdr": "Commander", "Gov": "Governor", "Sen": "Senator",
+    "Prof": "Professor", "Rev": "Reverend", "Hon": "Honorable", "Fr": "Father",
+    "Pres": "President", "Supt": "Superintendent", "Insp": "Inspector",
+}
+NAME = r"(?=\s+(?:[\"'“‘(]?[A-Z0-9]))"
+TITLE = re.compile(r"\b(?:(Mr|Mrs|Ms)\.|(" + "|".join(t for t in TITLES if t not in ("Mr", "Mrs", "Ms")) + r")\." + NAME + ")")
+# After a name, the period may also end the sentence.
+SUFFIXES = {"Jr": "Junior", "Sr": "Senior"}
+SUFFIX = re.compile(r"(?<=[A-Za-z,] )(Jr|Sr)\.")
+NUMBERED = {"No": "number", "Nos": "numbers", "Vol": "volume", "Vols": "volumes",
+            "Ch": "chapter", "Fig": "figure", "Pt": "part", "Ed": "edition"}
+NUMBERED_RE = re.compile(r"\b(" + "|".join(NUMBERED) + r")\.(?=\s*\d)", re.I)
+
+
+def ends_sentence(text, end):
+    """True when the period at text[end-1] also closes the sentence."""
+    rest = text[end:]
+    return not rest.strip() or re.match(r"\s+[\"'“‘(]?[A-Z]", rest) is not None
+
+
+def with_period(word, text, end):
+    return word + ("." if ends_sentence(text, end) else "")
+
+
+def saint_or_street(match, words):
+    """'St. Thomas' is Saint Thomas, 'Elm St.' is Elm Street; same for Dr."""
+    text = match.string
+    saint, street = words
+    before = text[:match.start()].rstrip()
+    prev = re.search(r"([\w'’]+)$", before)
+    if prev:
+        word = prev.group(1)
+        starts_sentence = re.search(r"(?:^|[.!?:;]\s*)[\"'“‘(]*$", before[:prev.start()]) is not None
+        # "Elm St.", "Baker St.", "42nd St." name a street; "saw St. Thomas" does not.
+        possessive = re.search(r"['’]s$", word) is not None
+        if word[0].isdigit() or (word[0].isupper() and word != "I" and not starts_sentence and not possessive):
+            return with_period(street, text, match.end())
+    return saint
+
+
+# Two capital letters that flite turns into a state name.
+STATE_NAMES = {"AK", "AZ", "CA", "DE", "FL", "GA", "HI", "IA", "KS", "MI", "NV", "NY"}
+# "AK-47", "PA-28", "MI5", "CO2", "AK-74s": a model name or formula, spelt out.
+MODEL = re.compile(r"(?<![\w-])([A-Z])([A-Z])(?:-|(?=\d))(\d)")
+# "AK 47" with a space, for the codes flite would make a state; not after a
+# comma, where it is an address ("Juneau, AK 99801").
+STATE_SPACE = re.compile(r"(?<!, )(?<![\w-])(" + "|".join(STATE_NAMES) + r") (?=\d)")
+LONE_AK = re.compile(r"(?<!, )(?<![\w-])AK(s?)\b")
+LOWER_AK = re.compile(r"(?<![\w-])[Aa]k-(?=\d)")
+MIG = re.compile(r"\bMIG(?=\b|-?\d)")
+
+CURRENCY = {"£": ("pound", "pounds"), "¥": ("yen", "yen"), "€": ("euro", "euros"),
+            "₩": ("won", "won"), "₹": ("rupee", "rupees"), "₽": ("ruble", "rubles")}
+AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+RANGE = r"(?:\s?(?:-|–|—|to)\s?[$£¥€₩₹₽]?" + AMOUNT + r")?"
+MONEY = re.compile(
+    r"(?<![A-Za-z])(US|A|C|NZ|HK|S)?\$?([£¥€₩₹₽])\s?(" + AMOUNT + RANGE + r")"
+    r"(\s+(?:thousand|million|billion|trillion)\b)?(\s+(?:pounds?|yen|euros?|won|rupees?|rubles?)\b)?"
+)
+US_DOLLARS = re.compile(r"\bUS\$\s?(" + AMOUNT + RANGE + r")(\s+(?:thousand|million|billion|trillion)\b)?")
+US = re.compile(r"(?<![\w.])US(?![\w$])")
+WW = re.compile(r"\bWW(I{1,2}|1|2)\b")
+UNITS = {"km": ("kilometer", "kilometers"), "kg": ("kilogram", "kilograms"),
+         "ft": ("foot", "feet"), "lb": ("pound", "pounds"), "lbs": ("pound", "pounds"),
+         "oz": ("ounce", "ounces"), "mi": ("mile", "miles"), "yd": ("yard", "yards"),
+         "km/h": ("kilometer per hour", "kilometers per hour"), "kph": ("kilometer per hour", "kilometers per hour")}
+UNIT = re.compile(r"(?<![\w.])((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)[ -]?(km/h|kph|km|kg|ft|lbs|lb|oz|yd|mi)\b(?!-)")
+TYPO_HEIGHT = re.compile(r"(?<![\w′])(\d)′\s?(\d{1,2})([,.]?)″")
+HEIGHT = re.compile(r"(?<![\w'])(\d)'\s?(\d{1,2})(?:\"|'')(?!\w)")
+LATIN = [(re.compile(r"\be\.g\.,?"), "for example,"), (re.compile(r"\bi\.e\.,?"), "that is,"),
+         (re.compile(r"\bvs\.(?=\s)"), "versus"), (re.compile(r"\bv\.(?= [A-Z])"), "versus")]
+ETC = re.compile(r"\betc\.")
+AMPM = re.compile(r"(?<=\d)\s?([ap])\.m\.", re.I)
+
+
+def spoken_range(amount):
+    """'300–500' and '$8,000–$9,000' read as '300 to 500'."""
+    return re.sub(r"\s?(?:-|–|—|to)\s?[$£¥€₩₹₽]?(?=\d)", " to ", amount)
+
+
+def normalize(line):
+    line = TYPO_HEIGHT.sub(lambda m: f"{m.group(1)} foot {m.group(2)}{m.group(3)}", line)
+    line = fold_letters(line)
+    line = HEIGHT.sub(lambda m: f"{m.group(1)} foot {m.group(2)}", line)
+
+    def money(m):
+        amount, scale, word = spoken_range(m.group(3)), m.group(4) or "", m.group(5)
+        if word:  # "¥125 yen" already says the currency.
+            return f"{amount}{scale}{word}"
+        one, many = CURRENCY[m.group(2)]
+        return f"{amount}{scale} {one if amount == '1' and not scale else many}"
+
+    line = MONEY.sub(money, line)
+    line = US_DOLLARS.sub(lambda m: f"{spoken_range(m.group(1))}{m.group(2) or ''} U S "
+                          + ("dollar" if m.group(1) == "1" and not m.group(2) else "dollars"), line)
+
+    for pattern, words in LATIN:
+        line = pattern.sub(words, line)
+    line = ETC.sub(lambda m: with_period("et cetera", m.string, m.end()), line)
+    line = AMPM.sub(lambda m: " " + m.group(1).upper() + " M" + ("." if ends_sentence(m.string, m.end()) else ""), line)
+    line = re.sub(r"\bSt\.", lambda m: saint_or_street(m, ("Saint", "Street")), line)
+    line = re.sub(r"\bDr\.", lambda m: saint_or_street(m, ("Doctor", "Drive")), line)
+    line = TITLE.sub(lambda m: TITLES[m.group(1) or m.group(2)], line)
+    line = SUFFIX.sub(lambda m: with_period(SUFFIXES[m.group(1)], m.string, m.end()), line)
+    line = NUMBERED_RE.sub(lambda m: NUMBERED[m.group(1).capitalize()] + " ", line)
+    line = re.sub(r"\b(number|numbers|volume|volumes|chapter|figure|part|edition)  +(?=\d)", r"\1 ", line)
+
+    line = WW.sub(lambda m: "World War " + ("One" if m.group(1) in ("I", "1") else "Two"), line)
+    line = MIG.sub("Mig", line)
+    line = LOWER_AK.sub("A K-", line)
+    line = MODEL.sub(lambda m: f"{m.group(1)} {m.group(2)}-{m.group(3)}", line)
+    if re.search(r"[a-z]", line):  # Not in an all-capitals heading ("HI 5", "LET US GO").
+        line = STATE_SPACE.sub(lambda m: f"{m.group(1)[0]} {m.group(1)[1]}-", line)
+        line = LONE_AK.sub(lambda m: "A K" + ("'s" if m.group(1) else ""), line)
+        line = US.sub("U S", line)
+
+    def unit(m):
+        one, many = UNITS[m.group(2)]
+        return f"{m.group(1)} {one if m.group(1) == '1' else many}"
+
+    line = UNIT.sub(unit, line)
+    return line
+
+
+if True:
+    trusted = len(sys.argv) > 3 and sys.argv[3] == "1"
+    out = []
+    with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            line = raw.rstrip("\n")
+            out.append(line if trusted and PAUSE_LINE.match(line.strip()) else normalize(line))
+    with open(sys.argv[2], "w", encoding="utf-8") as handle:
+        handle.write("\n".join(out) + "\n")
+PY
 }
 
 # Converts Markdown to one spoken block per line, with [[PAUSE ms]] lines for
@@ -464,10 +661,11 @@ concat_wavs_batched() {
 }
 
 # Parse flags
-while getopts "dLPrb:v:m:h" opt; do
+while getopts "dLNPrb:v:m:h" opt; do
     case "$opt" in
         d) DEBUG_MODE=true ;;
         L) LITERAL_MODE=true ;;
+        N) NORMALIZE=false ;;
         P) PACING=false ;;
         r) RUN_MODE=true ;;
         b) BPM=$OPTARG ;;
@@ -534,6 +732,17 @@ if [[ "$LITERAL_MODE" != true && "$INPUT_FILE" =~ \.(md|markdown)$ ]]; then
     SPEECH_HAS_PAUSES=1
 fi
 shopt -u nocasematch
+
+if [ "$NORMALIZE" = true ]; then
+    require_cmd python3
+    NORMALIZED_SOURCE="$TEMP_DIR/normalized_speech.txt"
+    if ! normalize_speech "$SPEECH_SOURCE" "$NORMALIZED_SOURCE" "$SPEECH_HAS_PAUSES"; then
+        echo "❌ Error: Failed to clean up the text for speech."
+        rm -rf "$TEMP_DIR"
+        exit 1
+    fi
+    SPEECH_SOURCE="$NORMALIZED_SOURCE"
+fi
 
 if [ "$PACING" = true ]; then
     require_cmd python3
